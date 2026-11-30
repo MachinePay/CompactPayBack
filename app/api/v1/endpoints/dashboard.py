@@ -13,13 +13,14 @@ from app.services.maquinas_relatorio import (
     ONLINE_SIGNAL_WINDOW,
     compute_financial_summary,
     compute_financial_summary_by_machine,
-    count_saidas_fechamento_aware,
+    count_saidas_by_machine_fechamento_aware,
     daily_revenue_totals,
     latest_activity_by_machine,
     movement_counts_by_machine,
     real_revenue_totals,
     resolve_date_window,
     sum_financial_summaries,
+    ticket_medio_por_premio,
     transacao_metodo_fisico_filter,
     transacao_tipo_in_filter,
     transacao_tipo_out_filter,
@@ -128,7 +129,8 @@ def dashboard_overview(
     total_fisico = resumo_periodo["faturamento_fisico"]
     # Descontando o que ja entrou num fechamento - mesmo clamp ja aplicado ao
     # faturamento e aos testes (compute_financial_summary_by_machine).
-    premios = count_saidas_fechamento_aware(db, maquinas_ids, start_dt, end_dt)
+    premios_por_maquina = count_saidas_by_machine_fechamento_aware(db, maquinas_ids, start_dt, end_dt)
+    premios = sum(premios_por_maquina.values())
 
     inicio_hoje, fim_hoje = resolve_date_window("dia")
     inicio_mes, fim_mes = resolve_date_window("mes")
@@ -141,7 +143,8 @@ def dashboard_overview(
         for maquina in maquinas
         if maquina.ultimo_sinal and (agora - maquina.ultimo_sinal) < ONLINE_SIGNAL_WINDOW
     ]
-    ticket_medio = resumo_periodo["ticket_medio"]
+    # Ticket medio = faturamento / premios entregues no periodo.
+    ticket_medio = ticket_medio_por_premio(faturamento, premios)
 
     daily_totals = daily_revenue_totals(db, maquinas_ids, start_dt, end_dt)
     total_days = max(1, (end_dt.date() - start_dt.date()).days + 1)
@@ -219,7 +222,10 @@ def dashboard_overview(
                 "total_faturado": resumo_cliente["faturamento_total"],
                 "faturamento_fisico": resumo_cliente["faturamento_fisico"],
                 "faturamento_digital": resumo_cliente["faturamento_digital"],
-                "ticket_medio": resumo_cliente["ticket_medio"],
+                "ticket_medio": ticket_medio_por_premio(
+                    resumo_cliente["faturamento_total"],
+                    sum(premios_por_maquina.get(mid, 0) for mid in machine_ids),
+                ),
                 "testes_count": resumo_cliente["testes_count"],
                 "testes_valor": resumo_cliente["testes_valor"],
                 "estornos_count": resumo_cliente["estornos_count"],
@@ -247,7 +253,10 @@ def dashboard_overview(
                 "total_faturado": resumo_maquina["faturamento_total"],
                 "faturamento_fisico": resumo_maquina["faturamento_fisico"],
                 "faturamento_digital": resumo_maquina["faturamento_digital"],
-                "ticket_medio": resumo_maquina["ticket_medio"],
+                "ticket_medio": ticket_medio_por_premio(
+                    resumo_maquina["faturamento_total"],
+                    premios_por_maquina.get(maquina.id_hardware, 0),
+                ),
                 "testes_count": resumo_maquina["testes_count"],
                 "testes_valor": resumo_maquina["testes_valor"],
                 "estornos_count": resumo_maquina["estornos_count"],

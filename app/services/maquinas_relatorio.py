@@ -1572,6 +1572,39 @@ def count_saidas_fechamento_aware(
     return total
 
 
+def count_saidas_by_machine_fechamento_aware(
+    db: Session, machine_ids: list[str], start_dt: datetime, end_dt: datetime
+) -> dict[str, int]:
+    """Mesma contagem de count_saidas_fechamento_aware, separada por maquina
+    (uma query so) - usada no ticket medio = faturamento / premios entregues."""
+    resultado = {machine_id: 0 for machine_id in machine_ids}
+    if not machine_ids:
+        return resultado
+    ultimos_fechamentos = _ultimo_fechamento_fim_por_maquina(db, machine_ids)
+    saidas_rows = (
+        db.query(Transacao.maquina_id, Transacao.data_hora)
+        .filter(
+            Transacao.maquina_id.in_(machine_ids),
+            transacao_tipo_out_filter(),
+            Transacao.data_hora >= start_dt,
+            Transacao.data_hora <= end_dt,
+        )
+        .all()
+    )
+    for maquina_id, data_hora in saidas_rows:
+        fim = ultimos_fechamentos.get(maquina_id)
+        effective_start = max(start_dt, fim) if fim else start_dt
+        if data_hora >= effective_start and maquina_id in resultado:
+            resultado[maquina_id] += 1
+    return resultado
+
+
+def ticket_medio_por_premio(faturamento: float, premios: int) -> float:
+    """Ticket medio = faturamento / premios entregues (quanto entra por
+    premio que sai). Sem saida no periodo, fica 0."""
+    return float(faturamento) / premios if premios else 0.0
+
+
 def serialize_machine_summary(
     db: Session,
     maquina: Maquina,
