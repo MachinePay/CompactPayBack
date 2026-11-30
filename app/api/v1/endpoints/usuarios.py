@@ -11,6 +11,7 @@ from app.models.models import Maquina, UserRole, Usuario
 from app.api.v1.endpoints.maquinas import excluir_maquina_cascata
 from app.schemas.usuario import UsuarioCreate, UsuarioOut, UsuarioUpdate
 from app.services.auditoria import registrar_auditoria
+from app.services.excluir_cliente import cliente_sem_usuarios, excluir_cliente_cascata
 from app.services.usuarios_helpers import (
     create_cliente_for_user,
     resolve_user_role,
@@ -199,5 +200,21 @@ def deletar_usuario(
         ),
     )
     db.delete(db_usuario)
+    db.flush()
+
+    # Se era o ultimo usuario do cliente, apaga o cliente tambem (senao ele
+    # continua aparecendo nos seletores "Escolha o cliente").
+    cliente_excluido = None
+    if cliente_id is not None and cliente_sem_usuarios(db, cliente_id):
+        cliente_excluido = excluir_cliente_cascata(db, cliente_id, user)
+        registrar_auditoria(
+            db,
+            user,
+            acao="CLIENTE_EXCLUIDO",
+            entidade_tipo="cliente",
+            entidade_id=cliente_id,
+            descricao=f"Cliente excluido junto com o ultimo usuario: {cliente_excluido}",
+        )
+
     db.commit()
-    return {"ok": True, "maquinas_excluidas": maquinas_excluidas}
+    return {"ok": True, "maquinas_excluidas": maquinas_excluidas, "cliente_excluido": bool(cliente_excluido)}
