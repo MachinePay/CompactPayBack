@@ -518,17 +518,33 @@ def on_message(client, userdata, msg):
         db.close()
     except Exception as e:
         print(f"Erro ao processar mensagem MQTT: {e}")
-        # Grava erro no banco de dados (Logs)
-        db = SessionLocal()
-        log = Logs(
-            message=str(e),
-            level="ERROR"
-        )
-        db.add(log)
-        db.commit()
-        db.close()
+        # Grava erro no banco de dados (Logs). Se o banco estiver fora (ex.:
+        # manutencao do Render em 08/12/2026), essa gravacao tambem falha; a
+        # excecao nao pode escapar daqui, senao derruba o loop MQTT de vez.
+        try:
+            db = SessionLocal()
+            log = Logs(
+                message=str(e),
+                level="ERROR"
+            )
+            db.add(log)
+            db.commit()
+            db.close()
+        except Exception as log_error:
+            print(f"Nao foi possivel gravar o erro MQTT no banco: {log_error}")
 
 def start_mqtt_worker():
+    # Supervisor: se o loop MQTT cair por qualquer motivo, reconecta sozinho
+    # em vez de deixar todas as maquinas "offline" ate um restart manual.
+    import time
+    while True:
+        try:
+            _run_mqtt_client()
+        except Exception as e:
+            print(f"Worker MQTT caiu, reiniciando em 10s: {e}")
+        time.sleep(10)
+
+def _run_mqtt_client():
     client = mqtt.Client(client_id=settings.MQTT_CLIENT_ID)
     if getattr(settings, "MQTT_USERNAME", None):
         client.username_pw_set(settings.MQTT_USERNAME, settings.MQTT_PASSWORD)
