@@ -7,7 +7,7 @@
 import os
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 os.environ.setdefault("DATABASE_URL", f"sqlite:///{tempfile.mkdtemp()}/compactpay-test-ble.db")
@@ -26,7 +26,7 @@ from app.db.session import SessionLocal, engine
 from app.main import app
 from app.models.confrapag import TerminalConfrapag
 from app.models.confrapag_ble import ChaveBlePlaca, EstadoBlePlaca
-from app.models.models import Cliente, HistoricoOperacao, Maquina, Transacao, UserRole, Usuario
+from app.models.models import Cliente, EventoTipo, HistoricoOperacao, Maquina, Transacao, UserRole, Usuario, VendaPagamento
 
 Base.metadata.create_all(bind=engine)
 
@@ -231,7 +231,7 @@ def test_atualizacao_de_firmware_vai_pela_pax():
         db.close()
     with TestClient(app) as client:
         pax = _terminal(client, "a")
-        dados = client.get("/api/v1/confrapag/ble/maquinas/BLE-1", headers=pax).json()
+        dados = client.get("/api/v1/confrapag/ble/maquinas/BLE-1?ota=1", headers=pax).json()
         assert dados["atualizacao"] == {
             "command_id": "cmd-ota-1",
             "url": "https://exemplo/firmware-files/ble_pax_1.2.0.bin",
@@ -248,7 +248,7 @@ def test_atualizacao_de_firmware_vai_pela_pax():
         finally:
             db.close()
         # Ainda pendente (PAX reiniciou no meio): continua sendo entregue para tentar de novo.
-        assert client.get("/api/v1/confrapag/ble/maquinas/BLE-1", headers=pax).json()["atualizacao"] is not None
+        assert client.get("/api/v1/confrapag/ble/maquinas/BLE-1?ota=1", headers=pax).json()["atualizacao"] is not None
 
         client.post(url, json={"eventos": ["STATUS|UPDATE_OK|cmd=cmd-ota-1"]}, headers=pax)
         client.post(url, json={"eventos": ["STATUS|ONLINE|fw=ble_pax_1.2.0|bt=1"]}, headers=pax)
@@ -259,4 +259,104 @@ def test_atualizacao_de_firmware_vai_pela_pax():
             assert maquina.firmware_version == "ble_pax_1.2.0"
         finally:
             db.close()
-        assert client.get("/api/v1/confrapag/ble/maquinas/BLE-1", headers=pax).json()["atualizacao"] is None
+        assert client.get("/api/v1/confrapag/ble/maquinas/BLE-1?ota=1", headers=pax).json()["atualizacao"] is None
+
+
+def test_aviso_whatsapp_diz_a_causa_nas_placas_bluetooth():
+    from app.services.confrapag_ble import diagnosticos_para_alerta
+    from app.services.whatsapp_alertas import valores_grupo
+
+    db = SessionLocal()
+    try:
+        db.query(EstadoBlePlaca).filter(EstadoBlePlaca.maquina_id == "BLE-1").delete()
+        db.commit()
+    finally:
+        db.close()
+    with TestClient(app) as client:
+        pax = _terminal(client, "a")
+        client.get("/api/v1/confrapag/ble/maquinas/BLE-1", headers=pax)  # cria a chave (placa Bluetooth)
+        # PAX conta que a placa caiu e continua falando com o sistema.
+        client.post("/api/v1/confrapag/ble/maquinas/BLE-1/estado", json={"conectada": False}, headers=pax)
+    db = SessionLocal()
+    try:
+        maquina = db.query(Maquina).filter(Maquina.id_hardware == "BLE-1").one()
+        maquina.ultimo_sinal = datetime.utcnow() - timedelta(hours=2)
+        db.commit()
+        causas = diagnosticos_para_alerta(db, [maquina])
+        assert "placa desligada" in causas["BLE-1"]
+        texto = valores_grupo(None, [(maquina, maquina.ultimo_sinal)], datetime.utcnow(), "offline", causas)["maquinas"]
+        assert "placa desligada ou fora do alcance da maquininha" in texto
+        # Sem causas (outras maquinas): linha igual a de antes.
+        assert "Bluetooth" not in valores_grupo(None, [(maquina, maquina.ultimo_sinal)], datetime.utcnow(), "offline")["maquinas"]
+    finally:
+        db.close()
+
+
+def test_atualizacao_com_app_antigo_falha_na_hora():
+    db = SessionLocal()
+    try:
+        maquina = db.query(Maquina).filter(Maquina.id_hardware == "BLE-1").one()
+        maquina.firmware_update_status = "sent"
+        maquina.firmware_update_url = "https://exemplo/firmware-files/ble.bin"
+        maquina.firmware_update_command_id = "cmd-ota-antigo"
+        maquina.firmware_update_requested_at = datetime.utcnow()
+        maquina.firmware_update_error = None
+        db.commit()
+    finally:
+        db.close()
+    with TestClient(app) as client:
+        # App 1.1.0: GET sem ota=1.
+        dados = client.get("/api/v1/confrapag/ble/maquinas/BLE-1", headers=_terminal(client, "a")).json()
+        assert dados["atualizacao"] is None
+    db = SessionLocal()
+    try:
+        maquina = db.query(Maquina).filter(Maquina.id_hardware == "BLE-1").one()
+        assert maquina.firmware_update_status == "failed"
+        assert "1.1.1" in maquina.firmware_update_error
+    finally:
+        db.close()
+
+
+def test_fichas_guardadas_entram_com_o_horario_real():
+    db = SessionLocal()
+    try:
+        # Fichas de outros testes acabaram de marcar credito: o filtro ignoraria a pelucia.
+        db.query(Maquina).filter(Maquina.id_hardware == "BLE-1").one().credito_liberado_em = None
+        db.commit()
+    finally:
+        db.close()
+    with TestClient(app) as client:
+        pax = _terminal(client, "a")
+        r = client.post(
+            "/api/v1/confrapag/ble/maquinas/BLE-1/eventos",
+            json={
+                "eventos": ["PELUCIA ENTREGUE (OUT)", "MOEDA DETECTADA (IN)", "MOEDA DETECTADA (IN)"],
+                "idades": [3600, 7200, 5],
+            },
+            headers=pax,
+        )
+        assert r.json()["processados"] == 3
+    db = SessionLocal()
+    try:
+        agora = datetime.utcnow()
+        fichas = (
+            db.query(Transacao)
+            .filter(Transacao.maquina_id == "BLE-1", Transacao.tipo == EventoTipo.in_flux)
+            .order_by(Transacao.id.desc())
+            .limit(2)
+            .all()
+        )
+        recente, antiga = fichas[0], fichas[1]
+        assert abs((agora - antiga.data_hora).total_seconds() - 7200) < 60
+        assert (agora - recente.data_hora).total_seconds() < 60  # 5 s: fica com a hora da chegada
+        venda = db.query(VendaPagamento).filter(VendaPagamento.transacao_id == antiga.id).one()
+        assert venda.created_at == antiga.data_hora
+        pelucia = (
+            db.query(Transacao)
+            .filter(Transacao.maquina_id == "BLE-1", Transacao.tipo == EventoTipo.out_flux)
+            .order_by(Transacao.id.desc())
+            .first()
+        )
+        assert abs((agora - pelucia.data_hora).total_seconds() - 3600) < 60
+    finally:
+        db.close()

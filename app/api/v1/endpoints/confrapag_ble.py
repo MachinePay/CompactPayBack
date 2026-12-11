@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.v1.endpoints.confrapag import get_db, get_terminal
@@ -30,7 +31,8 @@ from app.core.dependencies import get_current_user
 from app.core.escopo import eh_admin
 from app.models.confrapag import TerminalConfrapag
 from app.models.confrapag_ble import ChaveBlePlaca, EstadoBlePlaca
-from app.models.models import HistoricoOperacao, Maquina
+from app.models.models import HistoricoOperacao, Maquina, Transacao, VendaPagamento
+from app.services.confrapag_ble import situacao_bluetooth
 from app.services import confrapag as svc
 from app.services.auditoria import registrar_auditoria
 
@@ -94,22 +96,85 @@ def _atualizacao_pendente(maquina: Maquina) -> dict | None:
     }
 
 
+APP_SEM_OTA = "app da maquininha nao atualiza a placa por Bluetooth: instale o app ConfraPag 1.1.1 ou mais novo"
+
+
+def _recusar_atualizacao_app_antigo(db: Session, maquina: Maquina) -> None:
+    """App antigo (1.1.0) nao sabe atualizar: marca falha na hora, em vez de deixar o painel
+    24 h em "atualizacao enviada"."""
+    agora = datetime.utcnow()
+    maquina.firmware_update_status = "failed"
+    maquina.firmware_update_error = APP_SEM_OTA
+    maquina.firmware_update_finished_at = agora
+    db.add(
+        HistoricoOperacao(
+            maquina_id=maquina.id_hardware,
+            categoria="DISPOSITIVO",
+            descricao=f"Atualizacao de firmware nao aplicada: {APP_SEM_OTA}",
+            valor=None,
+            command_id=maquina.firmware_update_command_id,
+            pulse_status=None,
+            created_at=agora,
+        )
+    )
+    db.commit()
+
+
 @router.get("/maquinas/{machine_id}")
-def dados_ble(machine_id: str, db: Session = Depends(get_db), terminal=Depends(get_terminal)):
+def dados_ble(
+    machine_id: str,
+    ota: int = 0,
+    db: Session = Depends(get_db),
+    terminal=Depends(get_terminal),
+):
     """Chave (para assinar os comandos e parear a placa), configuracao de pulso do painel e a
-    atualizacao de firmware pedida no painel (null se nao houver)."""
+    atualizacao de firmware pedida no painel (null se nao houver).
+
+    ota=1: o app sabe passar firmware para a placa (1.1.1+). Sem ele, uma atualizacao pedida
+    e ainda nao iniciada e' marcada como falha (app antigo)."""
     maquina = svc.maquina_do_terminal(db, terminal, machine_id)
+    if not ota and maquina.firmware_update_status == "sent" and _atualizacao_pendente(maquina):
+        _recusar_atualizacao_app_antigo(db, maquina)
     registro = _chave_da_placa(db, maquina)
     return {
         "placa_id": maquina.id_hardware,
         "chave": registro.chave_hex,
         "config": _config_da_maquina(maquina),
-        "atualizacao": _atualizacao_pendente(maquina),
+        "atualizacao": _atualizacao_pendente(maquina) if ota else None,
     }
 
 
 class EventosPlaca(BaseModel):
     eventos: list[str] = Field(default_factory=list, max_length=EVENTOS_POR_LOTE)
+    # Ha quantos segundos cada evento aconteceu (mesma ordem; null = agora). A placa guarda as
+    # fichas/pelucias enquanto a PAX esta longe; com a idade, o painel grava o horario real.
+    idades: list[int | None] | None = Field(default=None, max_length=EVENTOS_POR_LOTE)
+
+
+IDADE_MINIMA_S = 60  # menos que isso fica com a hora da chegada
+IDADE_MAXIMA = timedelta(days=7)
+
+
+def _aplicar_horario_real(db: Session, maquina_id: str, transacao_antes: int, momento: datetime) -> None:
+    """Ficha/pelucia que a placa guardou: o processamento do MQTT gravou com a hora da chegada;
+    aqui volta para a hora em que aconteceu (transacao e venda criadas agora)."""
+    novas = (
+        db.query(Transacao)
+        .filter(Transacao.maquina_id == maquina_id, Transacao.id > transacao_antes)
+        .all()
+    )
+    if not novas:
+        return
+    for transacao in novas:
+        transacao.data_hora = momento
+    db.query(VendaPagamento).filter(VendaPagamento.transacao_id.in_([t.id for t in novas])).update(
+        {VendaPagamento.created_at: momento}, synchronize_session=False
+    )
+    db.commit()
+
+
+def _ultima_transacao(db: Session, maquina_id: str) -> int:
+    return db.query(func.max(Transacao.id)).filter(Transacao.maquina_id == maquina_id).scalar() or 0
 
 
 def _evento_valido(msg: str) -> bool:
@@ -129,11 +194,20 @@ def receber_eventos(machine_id: str, dados: EventosPlaca, db: Session = Depends(
     topico = f"/TEF/{maquina.id_hardware}/attrs"
     processados = 0
     ignorados = 0
-    for msg in dados.eventos:
+    agora = datetime.utcnow()
+    idades = dados.idades or []
+    for indice, msg in enumerate(dados.eventos):
         if not _evento_valido(msg):
             ignorados += 1
             continue
+        idade = idades[indice] if indice < len(idades) else None
+        momento = None
+        if msg in EVENTOS_FISICOS and idade is not None and idade >= IDADE_MINIMA_S:
+            momento = max(agora - timedelta(seconds=idade), agora - IDADE_MAXIMA)
+        antes = _ultima_transacao(db, maquina.id_hardware) if momento else 0
         on_message(None, None, SimpleNamespace(topic=topico, payload=msg.encode("utf-8")))
+        if momento:
+            _aplicar_horario_real(db, maquina.id_hardware, antes, momento)
         processados += 1
     if ignorados:
         print(f"[ConfraPag BLE] eventos ignorados machine={machine_id} terminal_app={terminal.id} qtd={ignorados}")
@@ -170,13 +244,6 @@ class EstadoConexao(BaseModel):
     rssi: int | None = Field(default=None, ge=-127, le=20)
     motivo: str | None = Field(default=None, max_length=120)
     firmware: str | None = Field(default=None, max_length=60)
-
-
-def _qualidade_rssi(rssi: int | None) -> int | None:
-    """RSSI do Bluetooth em %: -50 dBm ou melhor = 100, -100 dBm = 0."""
-    if rssi is None:
-        return None
-    return max(0, min(100, int(round((rssi + 100) * 2))))
 
 
 @router.post("/maquinas/{machine_id}/estado")
@@ -220,43 +287,6 @@ def informar_estado(machine_id: str, dados: EstadoConexao, db: Session = Depends
     return {"maquina_id": maquina.id_hardware, "conectada": estado.conectada, "mudou": mudou}
 
 
-def _situacao(db: Session, maquina: Maquina, estado: EstadoBlePlaca | None, terminal: TerminalConfrapag | None) -> dict:
-    agora = datetime.utcnow()
-    placa_online = svc.maquina_online(maquina)
-    if terminal is not None:
-        pax_visto_em = terminal.ultimo_uso_em
-        pax_online = bool(pax_visto_em and agora - pax_visto_em < svc.PAX_ONLINE_JANELA)
-    else:
-        # App sem o aviso de estado (1.1.0): usa a PAX vinculada a maquina.
-        pax_visto_em = None
-        pax_online = svc.status_terminal_maquina(db, maquina)["online"]
-    # O sinal "online" da placa so chega pela PAX conectada a ela por Bluetooth.
-    pax_online = pax_online or placa_online
-    # Sem aviso de estado, conectada = a placa mandou sinal recente.
-    conectada = bool(estado.conectada) if estado is not None else placa_online
-    if conectada and placa_online:
-        situacao, descricao = "ok", "Placa conectada por Bluetooth a maquininha"
-    elif not pax_online:
-        situacao, descricao = "pax_sem_contato", "Maquininha sem contato com o sistema (desligada ou sem internet)"
-    elif (estado is not None and not estado.conectada) or (estado is None and maquina.ultimo_sinal is not None):
-        situacao, descricao = "placa_desconectada", "Placa desligada ou fora do alcance do Bluetooth (maquininha funcionando)"
-    else:
-        situacao, descricao = "aguardando", "Aguardando a maquininha conectar na placa"
-    return {
-        "maquina_id": maquina.id_hardware,
-        "situacao": situacao,
-        "descricao": descricao,
-        "conectada": conectada,
-        "rssi": estado.rssi if estado and conectada else None,
-        "qualidade": _qualidade_rssi(estado.rssi) if estado and conectada else None,
-        "firmware": estado.firmware if estado else None,
-        "desde": estado.desde if estado else None,
-        "motivo": estado.motivo if estado else None,
-        "pax_online": pax_online,
-        "pax_visto_em": pax_visto_em,
-    }
-
-
 @router.get("/status")
 def status_bluetooth(cliente_id: int | None = None, db: Session = Depends(get_db), user=Depends(get_current_user)):
     """Painel: maquinas que ja usaram o modo Bluetooth (tem chave ou estado), com quem caiu."""
@@ -275,5 +305,5 @@ def status_bluetooth(cliente_id: int | None = None, db: Session = Depends(get_db
     for maquina in maquinas:
         estado = estados.get(maquina.id_hardware)
         terminal = terminais.get(estado.terminal_id) if estado and estado.terminal_id else None
-        resposta.append(_situacao(db, maquina, estado, terminal))
+        resposta.append(situacao_bluetooth(db, maquina, estado, terminal))
     return resposta

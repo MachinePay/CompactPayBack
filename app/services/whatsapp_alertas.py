@@ -356,8 +356,11 @@ def montar_mensagem(modelo: str, valores: dict) -> str:
     return texto
 
 
-def valores_grupo(cliente: Cliente | None, itens: list[tuple], agora: datetime, tipo: str) -> dict:
-    """itens: [(maquina, inicio_offline)] do mesmo cliente."""
+def valores_grupo(
+    cliente: Cliente | None, itens: list[tuple], agora: datetime, tipo: str, causas: dict[str, str] | None = None
+) -> dict:
+    """itens: [(maquina, inicio_offline)] do mesmo cliente. causas: maquina_id -> causa provavel
+    (placas por Bluetooth, ver app/services/confrapag_ble.py)."""
     itens = sorted(itens, key=lambda item: item[1])
     linhas = []
     for maquina, inicio in itens:
@@ -367,7 +370,9 @@ def valores_grupo(cliente: Cliente | None, itens: list[tuple], agora: datetime, 
             linhas.append(f"• *{nome}* (ID {maquina.id_hardware}) – ficou {tempo} sem sinal")
         else:
             local = f" – {maquina.localizacao}" if maquina.localizacao else ""
-            linhas.append(f"• *{nome}* (ID {maquina.id_hardware}){local} – sem sinal há {tempo}")
+            causa = (causas or {}).get(maquina.id_hardware)
+            causa = f" – {causa}" if causa else ""
+            linhas.append(f"• *{nome}* (ID {maquina.id_hardware}){local} – sem sinal há {tempo}{causa}")
     locais = list(dict.fromkeys(m.localizacao for m, _ in itens if m.localizacao))
     return {
         "cliente": cliente.nome_empresa if cliente else "",
@@ -503,6 +508,18 @@ def _enviar_para_cliente(
         enviados += 1
         time.sleep(PAUSA_ENTRE_MENSAGENS_SEGUNDOS)
     return enviados
+
+
+def _causas_bluetooth(db: Session, maquinas: list[Maquina]) -> dict[str, str]:
+    """Placas sem Wi-Fi (Bluetooth via maquininha): a causa vai na linha da maquina. Uma falha
+    aqui nunca impede o aviso."""
+    try:
+        from app.services.confrapag_ble import diagnosticos_para_alerta
+
+        return diagnosticos_para_alerta(db, maquinas)
+    except Exception:
+        logger.exception("Falha ao montar causa Bluetooth do aviso")
+        return {}
 
 
 def _online(maquina: Maquina, agora: datetime) -> bool:
@@ -677,7 +694,8 @@ def _avisar_quedas(db, config, agora, escolhas, maquinas, resultado) -> None:
                 )
             )
         db.commit()
-        texto = montar_mensagem(modelo_mensagem(config, "offline"), valores_grupo(cliente, itens, agora, "offline"))
+        causas = _causas_bluetooth(db, [m for m, _ in itens])
+        texto = montar_mensagem(modelo_mensagem(config, "offline"), valores_grupo(cliente, itens, agora, "offline", causas))
         if _enviar_para_cliente(db, config, cliente, "offline", texto, [m.id_hardware for m, _ in itens]):
             resultado["offline"] += 1
 
@@ -713,7 +731,8 @@ def _avisar_lembretes(db, config, agora, escolhas, abertos, por_id, resultado) -
             aviso.lembretes = (aviso.lembretes or 0) + 1
         db.commit()
         pares = [(maquina, inicio) for maquina, inicio, _ in itens]
-        texto = montar_mensagem(modelo_mensagem(config, "lembrete"), valores_grupo(cliente, pares, agora, "lembrete"))
+        causas = _causas_bluetooth(db, [m for m, _ in pares])
+        texto = montar_mensagem(modelo_mensagem(config, "lembrete"), valores_grupo(cliente, pares, agora, "lembrete", causas))
         if _enviar_para_cliente(db, config, cliente, "lembrete", texto, [m.id_hardware for m, _ in pares]):
             resultado["lembrete"] += 1
 
