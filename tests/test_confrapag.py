@@ -562,3 +562,67 @@ def test_split_valida_valores():
         assert client.put("/api/v1/confrapag/maquinas/CF-PAX/split", json={"ativo": True, "tipo": "valor", "valor": 1}, headers=admin).status_code == 422
         assert client.put("/api/v1/confrapag/maquinas/CF-PAX/split", json={**base, "tipo": "xyz", "valor": 1}, headers=admin).status_code == 422
         assert client.put("/api/v1/confrapag/maquinas/CF-APK/split", json={**base, "tipo": "valor", "valor": 1}, headers=admin).status_code == 404
+
+
+def test_relatorio_mostra_pax_vinculada_e_online():
+    from app.services.confrapag import status_terminal_maquina
+
+    with TestClient(app) as client:
+        db = SessionLocal()
+        try:
+            maquina = db.query(Maquina).filter(Maquina.id_hardware == "CF-PAX-2").one()
+            assert status_terminal_maquina(db, maquina)["status"] == "not_linked"
+        finally:
+            db.close()
+        codigo = _gerar_codigo(client, maquina="CF-PAX-2").json()["codigo"]
+        chave = client.post("/api/v1/confrapag/vincular", json={"codigo": codigo, "sn_terminal": "1493573964"}).json()["chave"]
+        client.get("/api/v1/confrapag/maquinas/CF-PAX-2", headers={"X-Terminal-Key": chave})
+        db = SessionLocal()
+        try:
+            maquina = db.query(Maquina).filter(Maquina.id_hardware == "CF-PAX-2").one()
+            st = status_terminal_maquina(db, maquina)
+            assert st == {"status": "online", "online": True, "terminal_id": "PAX 1493573964"}
+        finally:
+            db.close()
+
+
+# ---- Devolucao manual (sem API de estorno na ConfraPag) ---------------------
+
+def test_devolver_venda_confrapag_marca_e_pede_pulse(mqtt):
+    from app.models.models import HistoricoOperacao
+
+    with TestClient(app) as client:
+        headers = _chave(client)
+        assert _pagar(client, headers, tid="TID-DEVOLVER").status_code == 200
+        db = SessionLocal()
+        try:
+            venda = db.query(VendaPagamento).filter(VendaPagamento.provider_payment_id == "TID-DEVOLVER").one()
+            historico_id = venda.historico_id
+        finally:
+            db.close()
+        admin = _login(client, "admin@confrapag.test")
+        hist = client.get("/api/v1/maquinas/CF-PAX/historico", headers=admin)
+        assert hist.status_code == 200, hist.text
+        assert "TID-DEVOLVER" in hist.text and '"can_refund":true' in hist.text.replace(" ", "")
+
+        resp = client.post(f"/api/v1/maquinas/CF-PAX/pagamentos/{historico_id}/extorno", headers=admin)
+        assert resp.status_code == 200, resp.text
+        corpo = resp.json()
+        assert corpo["manual"] is True and "Pulse" in corpo["mensagem"] and "TID-DEVOLVER" in corpo["mensagem"]
+
+        de_novo = client.post(f"/api/v1/maquinas/CF-PAX/pagamentos/{historico_id}/extorno", headers=admin)
+        assert de_novo.status_code == 400
+        db = SessionLocal()
+        try:
+            assert db.get(HistoricoOperacao, historico_id).refunded_at is not None
+            venda = db.query(VendaPagamento).filter(VendaPagamento.provider_payment_id == "TID-DEVOLVER").one()
+            assert venda.refunded_at is not None
+        finally:
+            db.close()
+
+
+def test_venda_confrapag_de_teste_nao_pode_devolver():
+    assert svc.pode_estornar_manual("confrapag", None, "TID-X", is_teste=True) is False
+    assert svc.pode_estornar_manual("confrapag", None, None) is False
+    assert svc.pode_estornar_manual("mercado_pago", None, "TID-X") is False
+    assert svc.pode_estornar_manual("confrapag", None, "TID-X") is True

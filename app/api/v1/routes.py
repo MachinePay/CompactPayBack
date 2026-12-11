@@ -29,6 +29,7 @@ from app.api.v1.endpoints import (
     tela_point,
     totem,
     confrapag,
+    confrapag_ble,
     usuarios,
     usuarios_resumo,
     whatsapp,
@@ -70,4 +71,5 @@ router.include_router(smartapp.router)
 router.include_router(tela_point.router)
 router.include_router(totem.router)
 router.include_router(confrapag.router)
+router.include_router(confrapag_ble.router)
 router.include_router(whatsapp.router)

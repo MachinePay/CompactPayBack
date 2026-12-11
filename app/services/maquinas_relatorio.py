@@ -2091,7 +2091,7 @@ def build_machine_history_payload(
                     item.refunded_at,
                     provider_payment_id,
                     item.provider,
-                ),
+                ) or _confrapag_pode_estornar(item, provider_payment_id),
                 "descricao": item.descricao,
             }
         )
@@ -2277,6 +2277,11 @@ def build_machine_history_payload(
                 "status": "linked",
                 "terminal_id": escuta.terminal_id,
             }
+    if maquina.banco_pagamento == "confrapag_sdk":
+        # Maquininha PAX do banco ConfraPag: vinculada por codigo (app/services/confrapag.py).
+        from app.services.confrapag import status_terminal_maquina
+
+        terminal_status = status_terminal_maquina(db, maquina)
     ultima_atividade = max(
         [
             item
@@ -2639,7 +2644,7 @@ def build_all_machines_history_payload(
                     item.refunded_at,
                     provider_payment_id,
                     item.provider,
-                ),
+                ) or _confrapag_pode_estornar(item, provider_payment_id),
                 "descricao": item.descricao,
             }
         )
@@ -2875,3 +2880,14 @@ def build_all_machines_history_payload(
         "auditoria": [],
         "timeline": [],
     }
+
+
+
+def _confrapag_pode_estornar(item, provider_payment_id) -> bool:
+    from app.services.confrapag import pode_estornar_manual
+    return pode_estornar_manual(
+        getattr(item, "provider", None),
+        getattr(item, "refunded_at", None),
+        provider_payment_id,
+        bool(getattr(item, "is_teste", False)),
+    )

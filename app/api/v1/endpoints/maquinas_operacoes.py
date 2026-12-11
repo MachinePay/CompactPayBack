@@ -908,6 +908,9 @@ def estornar_pagamento_maquina(
         raise HTTPException(status_code=404, detail="Pagamento nao encontrado")
     if historico.refunded_at:
         raise HTTPException(status_code=400, detail="Pagamento ja foi estornado")
+    if str(historico.provider or "").strip().lower() == "confrapag":
+        from app.services.confrapag import estornar_manual
+        return estornar_manual(db, historico, machine_id, _get_user_email(user), user)
     payment_id = extract_provider_payment_id(historico)
     if str(historico.provider or "").strip().lower() == "stone":
         raise HTTPException(status_code=422, detail=STONE_SEM_ESTORNO_API)

@@ -535,3 +535,88 @@ def salvar_split(db: Session, maquina: Maquina, ativo: bool, tipo: str, valor: f
     db.commit()
     db.refresh(split)
     return split
+
+
+# ---- Status da maquininha no relatorio da maquina ---------------------------
+
+PAX_ONLINE_JANELA = timedelta(seconds=90)  # o app consulta o sistema a cada 20 s
+
+
+def status_terminal_maquina(db: Session, maquina: Maquina) -> dict:
+    """Coluna "Maquininha" do relatorio: a PAX vinculada por codigo a esta maquina.
+    Online = falou com o sistema nos ultimos 90 s (chave ativa)."""
+    vinculo = (
+        db.query(VinculoConfrapag)
+        .filter(VinculoConfrapag.maquina_id == maquina.id_hardware, VinculoConfrapag.terminal_id.isnot(None))
+        .order_by(VinculoConfrapag.usado_em.desc())
+        .first()
+    )
+    terminal = None
+    if vinculo:
+        terminal = (
+            db.query(TerminalConfrapag)
+            .filter(TerminalConfrapag.id == vinculo.terminal_id, TerminalConfrapag.ativo.is_(True))
+            .first()
+        )
+    if not terminal:
+        return {"status": "not_linked", "online": False, "terminal_id": None}
+    # Nome gerado na vinculacao: "PAX <placa> (<serie>)" -> mostra a serie, se houver.
+    serie = re.search(r"\(([^)]+)\)\s*$", terminal.nome or "")
+    rotulo = f"PAX {serie.group(1)}" if serie else (terminal.nome or "PAX ConfraPag")
+    online = bool(terminal.ultimo_uso_em and datetime.utcnow() - terminal.ultimo_uso_em < PAX_ONLINE_JANELA)
+    return {"status": "online" if online else "linked", "online": online, "terminal_id": rotulo}
+
+
+# ---- Devolucao (estorno) ---------------------------------------------------
+# A ConfraPag nao tem API para o servidor estornar: no SDK o cancelamento exige
+# o cartao do cliente na maquininha, e a Confrapix nao devolve Pix pago.
+# Aqui o painel so marca a venda como devolvida; o dinheiro volta pelo Pulse.
+
+AVISO_ESTORNO_PULSE = "Faca a devolucao no portal Pulse da ConfraPag"
+
+
+def pode_estornar_manual(provider, refunded_at, provider_payment_id, is_teste=False) -> bool:
+    return (
+        str(provider or "").strip().lower() == PROVIDER
+        and not refunded_at
+        and bool(provider_payment_id)
+        and not is_teste
+    )
+
+
+def estornar_manual(db: Session, historico: HistoricoOperacao, machine_id: str, email: str | None, user) -> dict:
+    from app.models.models import AuditoriaOperacao
+    from app.services.auditoria import registrar_auditoria
+
+    tid = historico.provider_payment_id
+    venda = db.query(VendaPagamento).filter(VendaPagamento.historico_id == historico.id).first()
+    if not tid or (venda is not None and venda.is_teste):
+        raise HTTPException(status_code=422, detail="Venda ConfraPag sem TID ou de teste: nao ha o que devolver")
+    agora = datetime.utcnow()
+    historico.refunded_at = agora
+    if venda:
+        venda.refunded_at = agora
+    db.add(
+        AuditoriaOperacao(
+            maquina_id=machine_id,
+            acao="EXTORNO",
+            descricao=f"Devolucao ConfraPag marcada manualmente tid={tid} (devolver no Pulse)",
+            executado_por_email=email,
+        )
+    )
+    registrar_auditoria(
+        db,
+        user,
+        acao="EXTORNO",
+        entidade_tipo="pagamento",
+        entidade_id=historico.id,
+        descricao=f"Devolucao ConfraPag manual maquina_id={machine_id} tid={tid}",
+    )
+    db.commit()
+    return {
+        "ok": True,
+        "manual": True,
+        "payment_id": tid,
+        "refunded_at": agora,
+        "mensagem": f"{AVISO_ESTORNO_PULSE} (TID {tid}).",
+    }
