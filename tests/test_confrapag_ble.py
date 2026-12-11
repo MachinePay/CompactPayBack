@@ -24,6 +24,7 @@ from app.core.security import get_password_hash
 from app.db.base import Base
 from app.db.session import SessionLocal, engine
 from app.main import app
+from app.models.confrapag import TerminalConfrapag
 from app.models.confrapag_ble import ChaveBlePlaca
 from app.models.models import Cliente, HistoricoOperacao, Maquina, Transacao, UserRole, Usuario
 
@@ -141,3 +142,54 @@ def test_pax_nao_manda_evento_para_maquina_de_outro_cliente():
             assert db.query(ChaveBlePlaca).filter(ChaveBlePlaca.maquina_id == "BLE-B").count() == 0
         finally:
             db.close()
+
+
+def test_estado_bluetooth_registra_troca_e_diz_quem_caiu():
+    with TestClient(app) as client:
+        pax = _terminal(client, "a")
+        admin = _login(client)
+        url = "/api/v1/confrapag/ble/maquinas/BLE-1/estado"
+
+        r = client.post(url, json={"conectada": True, "rssi": -60, "firmware": "ble_pax_1.0.0"}, headers=pax)
+        assert r.status_code == 200, r.text
+        assert r.json()["mudou"] is True
+        # Mesmo estado de novo (a cada minuto): nao enche o historico.
+        assert client.post(url, json={"conectada": True, "rssi": -70}, headers=pax).json()["mudou"] is False
+
+        # Placa online (sinal recente) + PAX falando + conectada = ok.
+        client.post("/api/v1/confrapag/ble/maquinas/BLE-1/eventos",
+                    json={"eventos": ["STATUS|ONLINE|fw=ble_pax_1.0.0|bt=1"]}, headers=pax)
+        status = {s["maquina_id"]: s for s in client.get(
+            f"/api/v1/confrapag/ble/status?cliente_id={IDS['a']}", headers=admin).json()}
+        assert status["BLE-1"]["situacao"] == "ok"
+        assert status["BLE-1"]["rssi"] == -70 and status["BLE-1"]["qualidade"] == 60
+
+        # Bluetooth caiu com a PAX funcionando: culpa da placa.
+        assert client.post(url, json={"conectada": False, "motivo": "conexão caiu"}, headers=pax).json()["mudou"] is True
+        status = {s["maquina_id"]: s for s in client.get(
+            f"/api/v1/confrapag/ble/status?cliente_id={IDS['a']}", headers=admin).json()}
+        assert status["BLE-1"]["situacao"] == "placa_desconectada"
+        assert status["BLE-1"]["rssi"] is None
+
+        db = SessionLocal()
+        try:
+            descricoes = [h.descricao for h in db.query(HistoricoOperacao)
+                          .filter(HistoricoOperacao.maquina_id == "BLE-1", HistoricoOperacao.descricao.like("Bluetooth:%"))]
+            assert len(descricoes) == 2
+            assert "desconectada" in descricoes[-1]
+            # PAX sumiu (ultimo contato velho): culpa da PAX, nao da placa.
+            terminal = db.query(TerminalConfrapag).filter(TerminalConfrapag.chave_hash.isnot(None)).order_by(TerminalConfrapag.id.desc()).first()
+            terminal.ultimo_uso_em = datetime(2020, 1, 1)
+            db.commit()
+        finally:
+            db.close()
+        status = {s["maquina_id"]: s for s in client.get(
+            f"/api/v1/confrapag/ble/status?cliente_id={IDS['a']}", headers=admin).json()}
+        assert status["BLE-1"]["situacao"] == "pax_sem_contato"
+
+
+def test_status_bluetooth_so_do_proprio_cliente():
+    with TestClient(app) as client:
+        client.get("/api/v1/confrapag/ble/maquinas/BLE-B", headers=_terminal(client, "b"))
+        lista = client.get(f"/api/v1/confrapag/ble/status?cliente_id={IDS['a']}", headers=_login(client)).json()
+        assert all(s["maquina_id"] != "BLE-B" for s in lista)

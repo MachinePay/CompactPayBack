@@ -5,6 +5,8 @@
 - GET  /confrapag/ble/maquinas/{id}          PAX: chave da placa (criada na 1a vez) + config de pulso
 - POST /confrapag/ble/maquinas/{id}/eventos  PAX: mensagens que a placa publicaria no MQTT
 - DELETE /confrapag/ble/maquinas/{id}/chave  painel: troca a chave (placa precisa parear de novo)
+- POST /confrapag/ble/maquinas/{id}/estado   PAX: placa conectada/desconectada + sinal (RSSI)
+- GET  /confrapag/ble/status                 painel: maquinas via Bluetooth e quem caiu (placa ou PAX)
 
 O pagamento continua em POST /confrapag/pagamentos (mesmas validacoes, mesmo TID unico): o
 backend grava a venda e cria o comando; o MQTT dele nao chega em ninguem (placa sem Wi-Fi) e a
@@ -25,8 +27,9 @@ from sqlalchemy.orm import Session
 from app.api.v1.endpoints.confrapag import get_db, get_terminal
 from app.core.dependencies import get_current_user
 from app.core.escopo import eh_admin
-from app.models.confrapag_ble import ChaveBlePlaca
-from app.models.models import Maquina
+from app.models.confrapag import TerminalConfrapag
+from app.models.confrapag_ble import ChaveBlePlaca, EstadoBlePlaca
+from app.models.models import HistoricoOperacao, Maquina
 from app.services import confrapag as svc
 from app.services.auditoria import registrar_auditoria
 
@@ -132,3 +135,111 @@ def trocar_chave(machine_id: str, db: Session = Depends(get_db), user=Depends(ge
     )
     db.commit()
     return {"maquina_id": machine_id, "apagada": bool(apagadas)}
+
+
+# ---- Estado da conexao Bluetooth (quem caiu) ----------------------------------
+
+class EstadoConexao(BaseModel):
+    conectada: bool
+    rssi: int | None = Field(default=None, ge=-127, le=20)
+    motivo: str | None = Field(default=None, max_length=120)
+    firmware: str | None = Field(default=None, max_length=60)
+
+
+def _qualidade_rssi(rssi: int | None) -> int | None:
+    """RSSI do Bluetooth em %: -50 dBm ou melhor = 100, -100 dBm = 0."""
+    if rssi is None:
+        return None
+    return max(0, min(100, int(round((rssi + 100) * 2))))
+
+
+@router.post("/maquinas/{machine_id}/estado")
+def informar_estado(machine_id: str, dados: EstadoConexao, db: Session = Depends(get_db), terminal=Depends(get_terminal)):
+    """A PAX conta se a placa esta conectada a ela. Nao mexe no ultimo_sinal (o "online" da
+    maquina continua vindo do sinal que a placa manda); so o historico registra a troca."""
+    maquina = svc.maquina_do_terminal(db, terminal, machine_id)
+    agora = datetime.utcnow()
+    estado = db.query(EstadoBlePlaca).filter(EstadoBlePlaca.maquina_id == maquina.id_hardware).first()
+    mudou = estado is None or estado.conectada != dados.conectada
+    if estado is None:
+        estado = EstadoBlePlaca(maquina_id=maquina.id_hardware)
+        db.add(estado)
+    if mudou:
+        estado.desde = agora
+        sinal = f", sinal {dados.rssi} dBm" if dados.rssi is not None else ""
+        motivo = f" ({dados.motivo})" if dados.motivo else ""
+        db.add(
+            HistoricoOperacao(
+                maquina_id=maquina.id_hardware,
+                categoria="DISPOSITIVO",
+                descricao=(
+                    f"Bluetooth: placa conectada a maquininha{sinal}"
+                    if dados.conectada
+                    else f"Bluetooth: placa desconectada da maquininha{motivo} - placa desligada ou fora de alcance"
+                ),
+                valor=None,
+                command_id=None,
+                pulse_status=None,
+                created_at=agora,
+            )
+        )
+    estado.conectada = dados.conectada
+    estado.terminal_id = terminal.id
+    estado.rssi = dados.rssi if dados.conectada else None
+    estado.motivo = None if dados.conectada else (dados.motivo or None)
+    if dados.firmware:
+        estado.firmware = dados.firmware
+    estado.atualizado_em = agora
+    db.commit()
+    return {"maquina_id": maquina.id_hardware, "conectada": estado.conectada, "mudou": mudou}
+
+
+def _situacao(maquina: Maquina, estado: EstadoBlePlaca | None, terminal: TerminalConfrapag | None) -> dict:
+    agora = datetime.utcnow()
+    pax_visto_em = terminal.ultimo_uso_em if terminal else None
+    pax_online = bool(pax_visto_em and agora - pax_visto_em < svc.PAX_ONLINE_JANELA)
+    placa_online = svc.maquina_online(maquina)
+    conectada = bool(estado and estado.conectada)
+    if pax_online and conectada and placa_online:
+        situacao, descricao = "ok", "Placa conectada por Bluetooth a maquininha"
+    elif pax_online and not conectada and estado is not None:
+        situacao, descricao = "placa_desconectada", "Placa desligada ou fora do alcance do Bluetooth (maquininha funcionando)"
+    elif not pax_online:
+        situacao, descricao = "pax_sem_contato", "Maquininha sem contato com o sistema (desligada ou sem internet)"
+    else:
+        situacao, descricao = "aguardando", "Aguardando a maquininha conectar na placa"
+    return {
+        "maquina_id": maquina.id_hardware,
+        "situacao": situacao,
+        "descricao": descricao,
+        "conectada": conectada,
+        "rssi": estado.rssi if estado and conectada else None,
+        "qualidade": _qualidade_rssi(estado.rssi) if estado and conectada else None,
+        "firmware": estado.firmware if estado else None,
+        "desde": estado.desde if estado else None,
+        "motivo": estado.motivo if estado else None,
+        "pax_online": pax_online,
+        "pax_visto_em": pax_visto_em,
+    }
+
+
+@router.get("/status")
+def status_bluetooth(cliente_id: int | None = None, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    """Painel: maquinas que ja usaram o modo Bluetooth (tem chave ou estado), com quem caiu."""
+    alvo = cliente_id if eh_admin(user) else user[2]
+    ids_ble = {m for (m,) in db.query(ChaveBlePlaca.maquina_id).all()} | {m for (m,) in db.query(EstadoBlePlaca.maquina_id).all()}
+    if not ids_ble:
+        return []
+    query = db.query(Maquina).filter(Maquina.id_hardware.in_(ids_ble), Maquina.banco_pagamento == svc.BANCO_CONFRAPAG)
+    if alvo is not None:
+        query = query.filter(Maquina.cliente_id == alvo)
+    maquinas = query.all()
+    estados = {e.maquina_id: e for e in db.query(EstadoBlePlaca).filter(EstadoBlePlaca.maquina_id.in_([m.id_hardware for m in maquinas])).all()}
+    terminal_ids = {e.terminal_id for e in estados.values() if e.terminal_id}
+    terminais = {t.id: t for t in db.query(TerminalConfrapag).filter(TerminalConfrapag.id.in_(terminal_ids)).all()} if terminal_ids else {}
+    resposta = []
+    for maquina in maquinas:
+        estado = estados.get(maquina.id_hardware)
+        terminal = terminais.get(estado.terminal_id) if estado and estado.terminal_id else None
+        resposta.append(_situacao(maquina, estado, terminal))
+    return resposta
