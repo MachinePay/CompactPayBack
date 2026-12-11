@@ -212,3 +212,51 @@ def test_status_sem_aviso_de_estado_usa_sinal_da_placa():
             f"/api/v1/confrapag/ble/status?cliente_id={IDS['a']}", headers=_login(client)).json()}
         assert status["BLE-1"]["situacao"] == "ok"
         assert status["BLE-1"]["conectada"] is True
+
+
+def test_atualizacao_de_firmware_vai_pela_pax():
+    """Pedido do painel (mesmos campos da rota /atualizacao) chega na PAX; o progresso volta
+    pelos STATUS UPDATE_* e a versao nova no ONLINE conclui."""
+    db = SessionLocal()
+    try:
+        maquina = db.query(Maquina).filter(Maquina.id_hardware == "BLE-1").one()
+        maquina.firmware_version = "ble_pax_1.1.0"
+        maquina.firmware_update_status = "sent"
+        maquina.firmware_update_url = "https://exemplo/firmware-files/ble_pax_1.2.0.bin"
+        maquina.firmware_update_command_id = "cmd-ota-1"
+        maquina.firmware_target_version = "BLE 1.2.0"
+        maquina.firmware_update_requested_at = datetime.utcnow()
+        db.commit()
+    finally:
+        db.close()
+    with TestClient(app) as client:
+        pax = _terminal(client, "a")
+        dados = client.get("/api/v1/confrapag/ble/maquinas/BLE-1", headers=pax).json()
+        assert dados["atualizacao"] == {
+            "command_id": "cmd-ota-1",
+            "url": "https://exemplo/firmware-files/ble_pax_1.2.0.bin",
+            "versao": "BLE 1.2.0",
+        }
+        url = "/api/v1/confrapag/ble/maquinas/BLE-1/eventos"
+        client.post(url, json={"eventos": ["STATUS|UPDATE_INICIADO|cmd=cmd-ota-1|url=https://exemplo/x.bin"]}, headers=pax)
+        client.post(url, json={"eventos": ["STATUS|UPDATE_PROGRESSO|cmd=cmd-ota-1|percent=40"]}, headers=pax)
+        db = SessionLocal()
+        try:
+            maquina = db.query(Maquina).filter(Maquina.id_hardware == "BLE-1").one()
+            assert maquina.firmware_update_status == "downloading"
+            assert maquina.firmware_update_progress == 40
+        finally:
+            db.close()
+        # Ainda pendente (PAX reiniciou no meio): continua sendo entregue para tentar de novo.
+        assert client.get("/api/v1/confrapag/ble/maquinas/BLE-1", headers=pax).json()["atualizacao"] is not None
+
+        client.post(url, json={"eventos": ["STATUS|UPDATE_OK|cmd=cmd-ota-1"]}, headers=pax)
+        client.post(url, json={"eventos": ["STATUS|ONLINE|fw=ble_pax_1.2.0|bt=1"]}, headers=pax)
+        db = SessionLocal()
+        try:
+            maquina = db.query(Maquina).filter(Maquina.id_hardware == "BLE-1").one()
+            assert maquina.firmware_update_status == "updated"
+            assert maquina.firmware_version == "ble_pax_1.2.0"
+        finally:
+            db.close()
+        assert client.get("/api/v1/confrapag/ble/maquinas/BLE-1", headers=pax).json()["atualizacao"] is None

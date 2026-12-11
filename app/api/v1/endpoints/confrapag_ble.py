@@ -3,6 +3,7 @@
     placa (firmware CP0001_BLE_PAX) <--BLE--> PAX (4G) <--HTTPS--> estas rotas
 
 - GET  /confrapag/ble/maquinas/{id}          PAX: chave da placa (criada na 1a vez) + config de pulso
+                                             + atualizacao de firmware pedida no painel (se houver)
 - POST /confrapag/ble/maquinas/{id}/eventos  PAX: mensagens que a placa publicaria no MQTT
 - DELETE /confrapag/ble/maquinas/{id}/chave  painel: troca a chave (placa precisa parear de novo)
 - POST /confrapag/ble/maquinas/{id}/estado   PAX: placa conectada/desconectada + sinal (RSSI)
@@ -17,7 +18,7 @@ processamento do mqtt_worker, entao painel, fila de comandos e relatorios nao mu
 Arquivo novo: nao altera rotas/fluxos existentes.
 """
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -70,15 +71,40 @@ def _chave_da_placa(db: Session, maquina: Maquina) -> ChaveBlePlaca:
     return registro
 
 
+# Atualizacao de firmware: o painel usa o mesmo botao/rota das placas Wi-Fi
+# (POST /maquinas/{id}/atualizacao grava url, versao e command_id; o MQTT nao chega numa placa
+# sem Wi-Fi). A PAX ve o pedido aqui, baixa o .bin e passa para a placa por Bluetooth; o
+# progresso volta pelos mesmos STATUS UPDATE_* (rota de eventos), entao o painel acompanha igual.
+ATUALIZACAO_PENDENTE = {"sent", "downloading"}
+ATUALIZACAO_VALIDADE = timedelta(hours=24)
+
+
+def _atualizacao_pendente(maquina: Maquina) -> dict | None:
+    if maquina.firmware_update_status not in ATUALIZACAO_PENDENTE:
+        return None
+    if not maquina.firmware_update_url or not maquina.firmware_update_command_id:
+        return None
+    pedido_em = maquina.firmware_update_requested_at
+    if not pedido_em or datetime.utcnow() - pedido_em > ATUALIZACAO_VALIDADE:
+        return None
+    return {
+        "command_id": maquina.firmware_update_command_id,
+        "url": maquina.firmware_update_url,
+        "versao": maquina.firmware_target_version,
+    }
+
+
 @router.get("/maquinas/{machine_id}")
 def dados_ble(machine_id: str, db: Session = Depends(get_db), terminal=Depends(get_terminal)):
-    """Chave (para assinar os comandos e parear a placa) e a configuracao de pulso do painel."""
+    """Chave (para assinar os comandos e parear a placa), configuracao de pulso do painel e a
+    atualizacao de firmware pedida no painel (null se nao houver)."""
     maquina = svc.maquina_do_terminal(db, terminal, machine_id)
     registro = _chave_da_placa(db, maquina)
     return {
         "placa_id": maquina.id_hardware,
         "chave": registro.chave_hex,
         "config": _config_da_maquina(maquina),
+        "atualizacao": _atualizacao_pendente(maquina),
     }
 
 
