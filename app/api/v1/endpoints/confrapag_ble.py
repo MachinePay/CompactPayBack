@@ -194,18 +194,26 @@ def informar_estado(machine_id: str, dados: EstadoConexao, db: Session = Depends
     return {"maquina_id": maquina.id_hardware, "conectada": estado.conectada, "mudou": mudou}
 
 
-def _situacao(maquina: Maquina, estado: EstadoBlePlaca | None, terminal: TerminalConfrapag | None) -> dict:
+def _situacao(db: Session, maquina: Maquina, estado: EstadoBlePlaca | None, terminal: TerminalConfrapag | None) -> dict:
     agora = datetime.utcnow()
-    pax_visto_em = terminal.ultimo_uso_em if terminal else None
-    pax_online = bool(pax_visto_em and agora - pax_visto_em < svc.PAX_ONLINE_JANELA)
     placa_online = svc.maquina_online(maquina)
-    conectada = bool(estado and estado.conectada)
-    if pax_online and conectada and placa_online:
+    if terminal is not None:
+        pax_visto_em = terminal.ultimo_uso_em
+        pax_online = bool(pax_visto_em and agora - pax_visto_em < svc.PAX_ONLINE_JANELA)
+    else:
+        # App sem o aviso de estado (1.1.0): usa a PAX vinculada a maquina.
+        pax_visto_em = None
+        pax_online = svc.status_terminal_maquina(db, maquina)["online"]
+    # O sinal "online" da placa so chega pela PAX conectada a ela por Bluetooth.
+    pax_online = pax_online or placa_online
+    # Sem aviso de estado, conectada = a placa mandou sinal recente.
+    conectada = bool(estado.conectada) if estado is not None else placa_online
+    if conectada and placa_online:
         situacao, descricao = "ok", "Placa conectada por Bluetooth a maquininha"
-    elif pax_online and not conectada and estado is not None:
-        situacao, descricao = "placa_desconectada", "Placa desligada ou fora do alcance do Bluetooth (maquininha funcionando)"
     elif not pax_online:
         situacao, descricao = "pax_sem_contato", "Maquininha sem contato com o sistema (desligada ou sem internet)"
+    elif (estado is not None and not estado.conectada) or (estado is None and maquina.ultimo_sinal is not None):
+        situacao, descricao = "placa_desconectada", "Placa desligada ou fora do alcance do Bluetooth (maquininha funcionando)"
     else:
         situacao, descricao = "aguardando", "Aguardando a maquininha conectar na placa"
     return {
@@ -241,5 +249,5 @@ def status_bluetooth(cliente_id: int | None = None, db: Session = Depends(get_db
     for maquina in maquinas:
         estado = estados.get(maquina.id_hardware)
         terminal = terminais.get(estado.terminal_id) if estado and estado.terminal_id else None
-        resposta.append(_situacao(maquina, estado, terminal))
+        resposta.append(_situacao(db, maquina, estado, terminal))
     return resposta

@@ -25,7 +25,7 @@ from app.db.base import Base
 from app.db.session import SessionLocal, engine
 from app.main import app
 from app.models.confrapag import TerminalConfrapag
-from app.models.confrapag_ble import ChaveBlePlaca
+from app.models.confrapag_ble import ChaveBlePlaca, EstadoBlePlaca
 from app.models.models import Cliente, HistoricoOperacao, Maquina, Transacao, UserRole, Usuario
 
 Base.metadata.create_all(bind=engine)
@@ -180,6 +180,7 @@ def test_estado_bluetooth_registra_troca_e_diz_quem_caiu():
             # PAX sumiu (ultimo contato velho): culpa da PAX, nao da placa.
             terminal = db.query(TerminalConfrapag).filter(TerminalConfrapag.chave_hash.isnot(None)).order_by(TerminalConfrapag.id.desc()).first()
             terminal.ultimo_uso_em = datetime(2020, 1, 1)
+            db.query(Maquina).filter(Maquina.id_hardware == "BLE-1").one().ultimo_sinal = datetime(2020, 1, 1)
             db.commit()
         finally:
             db.close()
@@ -193,3 +194,21 @@ def test_status_bluetooth_so_do_proprio_cliente():
         client.get("/api/v1/confrapag/ble/maquinas/BLE-B", headers=_terminal(client, "b"))
         lista = client.get(f"/api/v1/confrapag/ble/status?cliente_id={IDS['a']}", headers=_login(client)).json()
         assert all(s["maquina_id"] != "BLE-B" for s in lista)
+
+
+def test_status_sem_aviso_de_estado_usa_sinal_da_placa():
+    """App 1.1.0 nao manda /estado: placa online pela PAX = conectada, nao "maquininha sem contato"."""
+    db = SessionLocal()
+    try:
+        db.query(EstadoBlePlaca).filter(EstadoBlePlaca.maquina_id == "BLE-1").delete()
+        db.commit()
+    finally:
+        db.close()
+    with TestClient(app) as client:
+        pax = _terminal(client, "a")
+        client.post("/api/v1/confrapag/ble/maquinas/BLE-1/eventos",
+                    json={"eventos": ["STATUS|ONLINE|fw=ble_pax_1.0.0|bt=1"]}, headers=pax)
+        status = {s["maquina_id"]: s for s in client.get(
+            f"/api/v1/confrapag/ble/status?cliente_id={IDS['a']}", headers=_login(client)).json()}
+        assert status["BLE-1"]["situacao"] == "ok"
+        assert status["BLE-1"]["conectada"] is True
